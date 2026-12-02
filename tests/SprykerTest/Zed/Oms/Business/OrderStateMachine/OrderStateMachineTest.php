@@ -11,6 +11,7 @@ use Codeception\Test\Unit;
 use Exception;
 use Generated\Shared\Transfer\OmsCheckConditionsQueryCriteriaTransfer;
 use Generated\Shared\Transfer\OmsEventTriggerResponseTransfer;
+use Generated\Shared\Transfer\ReservationRequestTransfer;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderItemState;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderProcess;
 use Orm\Zed\Sales\Persistence\SpySalesOrder as ChildSpySalesOrder;
@@ -62,6 +63,12 @@ class OrderStateMachineTest extends Unit
      * @var string
      */
     public const COMMAND_NAME = 'commandName';
+
+    protected const string PROCESS_DUMMY_PAYMENT = 'DummyPayment01';
+
+    protected const string STATE_RESERVED = 'payment pending';
+
+    protected const string STATE_NOT_RESERVED = 'invalid';
 
     /**
      * @var \SprykerTest\Zed\Oms\OmsBusinessTester
@@ -417,6 +424,110 @@ class OrderStateMachineTest extends Unit
         );
 
         $this->assertOrderItemsTransitionedIntoNewState($itemsWithExpectedSourceState, 'paid');
+    }
+
+    /**
+     * @return array<string, array<bool>>
+     */
+    public function reservedFlagChangePositionDataProvider(): array
+    {
+        return [
+            'item with changed reserved flag is first in batch' => [false],
+            'item with changed reserved flag is last in batch' => [true],
+        ];
+    }
+
+    /**
+     * @dataProvider reservedFlagChangePositionDataProvider
+     */
+    public function testCheckConditionsForProcessUpdatesReservationOnlyForItemsWithChangedReservedFlag(bool $isChangedItemLast): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 3);
+        $changedOrderItem = $isChangedItemLast ? $orderItems[2] : $orderItems[0];
+        $orderStateMachine = $this->createOrderStateMachineMovingItemToState($changedOrderItem, static::STATE_NOT_RESERVED, $this->createReservationSpyExpectingSingleUpdateForSku($changedOrderItem->getSku()));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+    }
+
+    /**
+     * @return array<\Orm\Zed\Sales\Persistence\SpySalesOrderItem>
+     */
+    protected function createOrderItemsInStateWithUniqueSkus(string $stateName, int $orderItemsAmount): array
+    {
+        $salesOrderEntity = $this->tester->createOrderWithOrderItemsInStateAndProcessForStore('DE', $stateName, static::PROCESS_DUMMY_PAYMENT, $orderItemsAmount);
+
+        $orderItems = [];
+        foreach ($salesOrderEntity->getItems() as $salesOrderItemEntity) {
+            $salesOrderItemEntity->setSku(uniqid('sku-', true))->save();
+            $orderItems[] = $salesOrderItemEntity;
+        }
+
+        return $orderItems;
+    }
+
+    protected function createReservationSpyExpectingSingleUpdateForSku(string $sku): ReservationInterface
+    {
+        $reservationMock = $this->getReservationMock();
+        $reservationMock->expects($this->once())
+            ->method('updateReservation')
+            ->with($this->callback(function (ReservationRequestTransfer $reservationRequestTransfer) use ($sku): bool {
+                return $reservationRequestTransfer->getSku() === $sku;
+            }));
+
+        return $reservationMock;
+    }
+
+    protected function createDummyPaymentProcess(): ProcessInterface
+    {
+        $omsBusinessFactory = new OmsBusinessFactory();
+        $omsBusinessFactory->setConfig($this->tester->getModuleConfig());
+
+        return $omsBusinessFactory->createOrderStateMachineBuilder()->createProcess(static::PROCESS_DUMMY_PAYMENT);
+    }
+
+    protected function createOrderStateMachineMovingItemToState(
+        SpySalesOrderItem $changedOrderItem,
+        string $targetStateName,
+        ReservationInterface $reservation
+    ): OrderStateMachine {
+        /** @var \Spryker\Zed\Oms\OmsConfig $omsConfig */
+        $omsConfig = $this->tester->getModuleConfig();
+        $omsBusinessFactory = new OmsBusinessFactory();
+        $omsBusinessFactory->setConfig($omsConfig);
+
+        $orderStateMachineMock = $this->getMockBuilder(OrderStateMachine::class)
+            ->setConstructorArgs([
+                new OmsQueryContainer(),
+                $omsBusinessFactory->createOrderStateMachineBuilder(),
+                $omsBusinessFactory->createUtilTransitionLog([]),
+                $omsBusinessFactory->createOrderStateMachineTimeout(),
+                $omsBusinessFactory->createUtilReadOnlyArrayObject([static::PROCESS_DUMMY_PAYMENT]),
+                new ConditionCollection(),
+                [],
+                $reservation,
+                $omsConfig,
+                $omsBusinessFactory->createEventTriggeredNotifier(),
+            ])
+            ->onlyMethods(['checkCondition', 'filterItemsWithOnEnterEvent', 'triggerOnEnterEvents'])
+            ->getMock();
+
+        $orderStateMachineMock->method('filterItemsWithOnEnterEvent')->willReturn([]);
+        $orderStateMachineMock->method('checkCondition')->willReturnCallback(
+            function (array $transitions, SpySalesOrderItem $orderItem, StateInterface $sourceState) use ($changedOrderItem, $targetStateName): StateInterface {
+                if ($orderItem->getIdSalesOrderItem() !== $changedOrderItem->getIdSalesOrderItem()) {
+                    return $sourceState;
+                }
+
+                $targetState = new State();
+                $targetState->setName($targetStateName);
+
+                return $targetState;
+            },
+        );
+
+        return $orderStateMachineMock;
     }
 
     /**

@@ -943,8 +943,13 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
 
         $this->commit();
 
-        foreach ($indexedOrderItemEntities as $orderItemEntity) {
-            $this->updateOmsReservation($process, $sourceState, $targetState, $orderItemEntity);
+        foreach ($indexedOrderItemEntities as $idSalesOrderItem => $orderItemEntity) {
+            $this->updateOmsReservation(
+                $processes[$orderItemEntity->getProcess()->getName()],
+                $sourceStateBuffer[$idSalesOrderItem],
+                $orderItemEntity->getState()->getName(),
+                $orderItemEntity,
+            );
             $log->save($orderItemEntity);
         }
     }

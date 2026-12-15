@@ -33,6 +33,8 @@
         "spryker/code-sniffer": "*",
         "spryker/container": "*",
         "spryker/customer": "*",
+        "spryker/product-offer-sales": "*",
+        "spryker/product-packaging-unit": "*",
         "spryker/sales-payment": "*",
         "spryker/shipment": "*",
         "spryker/testify": "*"

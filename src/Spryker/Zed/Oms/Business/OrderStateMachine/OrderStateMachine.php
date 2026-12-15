@@ -17,6 +17,7 @@ use LogicException;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderItemState;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderItemStateQuery;
 use Orm\Zed\Sales\Persistence\SpySalesOrderItem;
+use Propel\Runtime\Propel;
 use Spryker\Shared\ErrorHandler\ErrorLogger;
 use Spryker\Zed\Oms\Business\Notifier\EventTriggeredNotifierInterface;
 use Spryker\Zed\Oms\Business\Process\ProcessInterface;
@@ -862,8 +863,8 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
         $currentTime = new DateTime('now');
         $timeoutModel = clone $this->timeout;
 
-        $this->handleDatabaseTransaction(function () use ($orderItems, $processes, $sourceStateBuffer, $timeoutModel, $log, $currentTime) {
-            $this->executeBulkSaveOrderItemTransaction(
+        $reservationRequestTransfers = $this->handleDatabaseTransaction(function () use ($orderItems, $processes, $sourceStateBuffer, $timeoutModel, $log, $currentTime) {
+            return $this->executeBulkSaveOrderItemTransaction(
                 $orderItems,
                 $processes,
                 $sourceStateBuffer,
@@ -871,6 +872,52 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
                 $log,
                 $currentTime,
             );
+        });
+
+        $this->updateReservations($reservationRequestTransfers);
+    }
+
+    /**
+     * @param array<string, \Generated\Shared\Transfer\ReservationRequestTransfer> $reservationRequestTransfers
+     *
+     * @throws \Exception
+     */
+    protected function updateReservations(array $reservationRequestTransfers): void
+    {
+        ksort($reservationRequestTransfers, SORT_STRING);
+        $isCallerTransactionOpen = $this->isCallerTransactionOpen();
+
+        foreach ($reservationRequestTransfers as $reservationRequestTransfer) {
+            try {
+                $this->updateReservationInTransaction($reservationRequestTransfer);
+            } catch (Exception $exception) {
+                if ($isCallerTransactionOpen) {
+                    throw $exception;
+                }
+
+                $this->retryReservationUpdate($reservationRequestTransfer);
+            }
+        }
+    }
+
+    protected function isCallerTransactionOpen(): bool
+    {
+        return Propel::getConnection()->inTransaction();
+    }
+
+    protected function retryReservationUpdate(ReservationRequestTransfer $reservationRequestTransfer): void
+    {
+        try {
+            $this->updateReservationInTransaction($reservationRequestTransfer);
+        } catch (Exception $exception) {
+            ErrorLogger::getInstance()->log($exception);
+        }
+    }
+
+    protected function updateReservationInTransaction(ReservationRequestTransfer $reservationRequestTransfer): void
+    {
+        $this->handleDatabaseTransaction(function () use ($reservationRequestTransfer): void {
+            $this->reservation->updateReservation($reservationRequestTransfer);
         });
     }
 
@@ -917,7 +964,7 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
      * @param \Spryker\Zed\Oms\Business\Util\TransitionLogInterface $log
      * @param \DateTime $currentTime
      *
-     * @return void
+     * @return array<string, \Generated\Shared\Transfer\ReservationRequestTransfer>
      */
     protected function executeBulkSaveOrderItemTransaction(
         array $orderItemEntities,
@@ -943,15 +990,47 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
 
         $this->commit();
 
+        $reservationRequestTransfers = [];
         foreach ($indexedOrderItemEntities as $idSalesOrderItem => $orderItemEntity) {
-            $this->updateOmsReservation(
+            $log->save($orderItemEntity);
+
+            $isReservedFlagChanged = $this->isReservedFlagChanged(
                 $processes[$orderItemEntity->getProcess()->getName()],
                 $sourceStateBuffer[$idSalesOrderItem],
                 $orderItemEntity->getState()->getName(),
-                $orderItemEntity,
             );
-            $log->save($orderItemEntity);
+
+            if (!$isReservedFlagChanged) {
+                continue;
+            }
+
+            $reservationRequestTransfer = $this->createReservationRequestTransfer($orderItemEntity);
+            $reservationRequestTransfers[$this->createReservationRequestKey($reservationRequestTransfer)] = $reservationRequestTransfer;
         }
+
+        return $reservationRequestTransfers;
+    }
+
+    protected function createReservationRequestTransfer(SpySalesOrderItem $salesOrderItem): ReservationRequestTransfer
+    {
+        return (new ReservationRequestTransfer())->fromArray($salesOrderItem->toArray(), true);
+    }
+
+    protected function createReservationRequestKey(ReservationRequestTransfer $reservationRequestTransfer): string
+    {
+        return json_encode(
+            [
+                $reservationRequestTransfer->getSku(),
+                $reservationRequestTransfer->getProductOfferReference(),
+                $reservationRequestTransfer->getAmountSku(),
+            ],
+            JSON_THROW_ON_ERROR,
+        );
+    }
+
+    protected function isReservedFlagChanged(ProcessInterface $process, string $sourceState, string $targetState): bool
+    {
+        return $process->getStateFromAllProcesses($sourceState)->isReserved() !== $process->getStateFromAllProcesses($targetState)->isReserved();
     }
 
     /**
@@ -1028,14 +1107,11 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
         string $targetState,
         SpySalesOrderItem $salesOrderItem
     ): void {
-        $sourceStateIsReserved = $process->getStateFromAllProcesses($sourceState)->isReserved();
-        $targetStateIsReserved = $process->getStateFromAllProcesses($targetState)->isReserved();
-
-        if ($sourceStateIsReserved !== $targetStateIsReserved) {
-            $reservationRequestTransfer = (new ReservationRequestTransfer())
-                ->fromArray($salesOrderItem->toArray(), true);
-            $this->reservation->updateReservation($reservationRequestTransfer);
+        if (!$this->isReservedFlagChanged($process, $sourceState, $targetState)) {
+            return;
         }
+
+        $this->reservation->updateReservation($this->createReservationRequestTransfer($salesOrderItem));
     }
 
     /**

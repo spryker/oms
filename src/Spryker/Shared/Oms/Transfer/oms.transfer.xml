@@ -166,6 +166,8 @@
         <property name="store" type="Store"/>
         <property name="reservationQuantity" type="decimal"/>
         <property name="stores" type="Store[]" singular="store"/>
+        <property name="productOfferReference" type="string"/>
+        <property name="amountSku" type="string"/>
     </transfer>
 
     <transfer name="ReservationResponse">

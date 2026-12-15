@@ -1,5 +1,9 @@
 {
     "include": {
         "spryker/transfer": "Provides transfer objects definition with `::get*OrFail()` functionality."
+    },
+    "include-dev": {
+        "spryker/product-offer-sales": "Provides the product_offer_reference column of spy_sales_order_item for tests.",
+        "spryker/product-packaging-unit": "Provides the amount_sku column of spy_sales_order_item for tests."
     }
 }

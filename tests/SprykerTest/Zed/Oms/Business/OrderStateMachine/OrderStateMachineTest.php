@@ -7,7 +7,10 @@
 
 namespace SprykerTest\Zed\Oms\Business\OrderStateMachine;
 
+use ArrayObject;
+use Closure;
 use Codeception\Test\Unit;
+use Error;
 use Exception;
 use Generated\Shared\Transfer\OmsCheckConditionsQueryCriteriaTransfer;
 use Generated\Shared\Transfer\OmsEventTriggerResponseTransfer;
@@ -16,6 +19,7 @@ use Orm\Zed\Oms\Persistence\SpyOmsOrderItemState;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderProcess;
 use Orm\Zed\Sales\Persistence\SpySalesOrder as ChildSpySalesOrder;
 use Orm\Zed\Sales\Persistence\SpySalesOrderItem;
+use Propel\Runtime\Propel;
 use ReflectionClass;
 use Spryker\Zed\Oms\Business\Notifier\EventTriggeredNotifier;
 use Spryker\Zed\Oms\Business\OmsBusinessFactory;
@@ -69,6 +73,12 @@ class OrderStateMachineTest extends Unit
     protected const string STATE_RESERVED = 'payment pending';
 
     protected const string STATE_NOT_RESERVED = 'invalid';
+
+    protected const string RESERVATION_KEY_PART_A = 'key-part-a';
+
+    protected const string RESERVATION_KEY_PART_B = 'key-part-b';
+
+    protected const string LOCK_WAIT_TIMEOUT_MESSAGE = 'Lock wait timeout exceeded';
 
     /**
      * @var \SprykerTest\Zed\Oms\OmsBusinessTester
@@ -445,10 +455,142 @@ class OrderStateMachineTest extends Unit
         // Arrange
         $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 3);
         $changedOrderItem = $isChangedItemLast ? $orderItems[2] : $orderItems[0];
-        $orderStateMachine = $this->createOrderStateMachineMovingItemToState($changedOrderItem, static::STATE_NOT_RESERVED, $this->createReservationSpyExpectingSingleUpdateForSku($changedOrderItem->getSku()));
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState([$changedOrderItem], static::STATE_NOT_RESERVED, $this->createReservationSpyExpectingSingleUpdateForSku($changedOrderItem->getSku()));
 
         // Act
         $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+    }
+
+    public function testCheckConditionsForProcessUpdatesReservationOnceWhenSeveralItemsOfOneSkuChangeReservedFlag(): void
+    {
+        // Arrange
+        $sku = uniqid('sku-', true);
+        $orderItems = $this->createOrderItemsInStateWithSkus(static::STATE_RESERVED, [$sku, $sku, $sku]);
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyExpectingSingleUpdateForSku($sku));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+    }
+
+    public function testCheckConditionsForProcessUpdatesReservationsOrderedBySku(): void
+    {
+        // Arrange
+        $skuPrefix = uniqid('sku-', true);
+        $orderItems = $this->createOrderItemsInStateWithSkus(static::STATE_RESERVED, [$skuPrefix . 'c', $skuPrefix . 'a', $skuPrefix . 'b']);
+        $updatedSkus = new ArrayObject();
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyCollectingUpdatedSkus($updatedSkus));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+
+        // Assert
+        $this->assertSame([$skuPrefix . 'a', $skuPrefix . 'b', $skuPrefix . 'c'], $updatedSkus->getArrayCopy());
+    }
+
+    public function testCheckConditionsForProcessUpdatesRemainingReservationsWithoutThrowingWhenOneReservationUpdateFails(): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 3);
+        $failingSku = $orderItems[1]->getSku();
+        $updatedSkus = new ArrayObject();
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyFailingUpdatesOfSku($failingSku, $updatedSkus));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+
+        // Assert
+        $this->assertEqualsCanonicalizing([$orderItems[0]->getSku(), $failingSku, $failingSku, $orderItems[2]->getSku()], $updatedSkus->getArrayCopy());
+    }
+
+    public function testCheckConditionsForProcessRetriesFailedReservationUpdateOnce(): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 1);
+        $updatedSkus = new ArrayObject();
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyFailingFirstUpdate($updatedSkus));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+
+        // Assert
+        $this->assertSame([$orderItems[0]->getSku(), $orderItems[0]->getSku()], $updatedSkus->getArrayCopy());
+    }
+
+    public function testCheckConditionsForProcessThrowsReservationUpdateExceptionWithoutRetryWhenCallerTransactionIsOpen(): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 2);
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyExpectingSingleUpdateThrowing(new Exception(static::LOCK_WAIT_TIMEOUT_MESSAGE)), true);
+
+        // Expect
+        $this->expectExceptionMessage(static::LOCK_WAIT_TIMEOUT_MESSAGE);
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+    }
+
+    public function testCheckConditionsForProcessThrowsErrorWhenReservationUpdateFailsWithError(): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 2);
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyThrowing(new Error('Call to undefined method')));
+
+        // Expect
+        $this->expectException(Error::class);
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+    }
+
+    /**
+     * @return array<string, array<\Closure>>
+     */
+    public function reservationKeyPartDataProvider(): array
+    {
+        return [
+            'product offer reference' => [
+                fn (SpySalesOrderItem $salesOrderItem, string $productOfferReference): SpySalesOrderItem => $salesOrderItem->setProductOfferReference($productOfferReference),
+                fn (ReservationRequestTransfer $reservationRequestTransfer): ?string => $reservationRequestTransfer->getProductOfferReference(),
+            ],
+            'amount sku' => [
+                fn (SpySalesOrderItem $salesOrderItem, string $amountSku): SpySalesOrderItem => $salesOrderItem->setAmountSku($amountSku),
+                fn (ReservationRequestTransfer $reservationRequestTransfer): ?string => $reservationRequestTransfer->getAmountSku(),
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider reservationKeyPartDataProvider
+     */
+    public function testCheckConditionsForProcessUpdatesReservationPerKeyPartWhenItemsOfOneSkuHaveDifferentKeyParts(
+        Closure $orderItemKeyPartSetter,
+        Closure $reservationRequestKeyPartReader
+    ): void {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithOneSkuAndKeyParts(static::STATE_RESERVED, [static::RESERVATION_KEY_PART_B, static::RESERVATION_KEY_PART_A, static::RESERVATION_KEY_PART_B], $orderItemKeyPartSetter);
+        $updatedKeyParts = new ArrayObject();
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyCollecting($updatedKeyParts, $reservationRequestKeyPartReader));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+
+        // Assert
+        $this->assertSame([static::RESERVATION_KEY_PART_A, static::RESERVATION_KEY_PART_B], $updatedKeyParts->getArrayCopy());
+    }
+
+    public function testCheckConditionsForProcessUpdatesEachReservationInOwnTransactionAfterOrderItemSaveTransactionIsClosed(): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, 2);
+        $transactionNestingLevels = new ArrayObject();
+        $orderStateMachine = $this->createOrderStateMachineMovingItemsToState($orderItems, static::STATE_NOT_RESERVED, $this->createReservationSpyCollectingTransactionNestingLevels($transactionNestingLevels));
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, [static::STATE_RESERVED => [static::STATE_NOT_RESERVED]], $orderItems);
+
+        // Assert
+        $expectedTransactionNestingLevel = $this->getTransactionNestingLevel() + 1;
+        $this->assertSame([$expectedTransactionNestingLevel, $expectedTransactionNestingLevel], $transactionNestingLevels->getArrayCopy());
     }
 
     /**
@@ -456,15 +598,121 @@ class OrderStateMachineTest extends Unit
      */
     protected function createOrderItemsInStateWithUniqueSkus(string $stateName, int $orderItemsAmount): array
     {
-        $salesOrderEntity = $this->tester->createOrderWithOrderItemsInStateAndProcessForStore('DE', $stateName, static::PROCESS_DUMMY_PAYMENT, $orderItemsAmount);
+        $skus = [];
+        for ($i = 0; $i < $orderItemsAmount; $i++) {
+            $skus[] = uniqid('sku-', true);
+        }
+
+        return $this->createOrderItemsInStateWithSkus($stateName, $skus);
+    }
+
+    /**
+     * @param array<string> $skus
+     *
+     * @return array<\Orm\Zed\Sales\Persistence\SpySalesOrderItem>
+     */
+    protected function createOrderItemsInStateWithSkus(string $stateName, array $skus): array
+    {
+        $salesOrderEntity = $this->tester->createOrderWithOrderItemsInStateAndProcessForStore('DE', $stateName, static::PROCESS_DUMMY_PAYMENT, count($skus));
 
         $orderItems = [];
-        foreach ($salesOrderEntity->getItems() as $salesOrderItemEntity) {
-            $salesOrderItemEntity->setSku(uniqid('sku-', true))->save();
+        foreach (array_values($salesOrderEntity->getItems()->getData()) as $i => $salesOrderItemEntity) {
+            $salesOrderItemEntity->setSku($skus[$i])->save();
             $orderItems[] = $salesOrderItemEntity;
         }
 
         return $orderItems;
+    }
+
+    /**
+     * @param array<string> $keyParts
+     *
+     * @return array<\Orm\Zed\Sales\Persistence\SpySalesOrderItem>
+     */
+    protected function createOrderItemsInStateWithOneSkuAndKeyParts(string $stateName, array $keyParts, Closure $orderItemKeyPartSetter): array
+    {
+        $orderItems = $this->createOrderItemsInStateWithSkus($stateName, array_fill(0, count($keyParts), uniqid('sku-', true)));
+
+        foreach ($orderItems as $i => $orderItem) {
+            $orderItemKeyPartSetter($orderItem, $keyParts[$i])->save();
+        }
+
+        return $orderItems;
+    }
+
+    protected function createReservationSpyCollectingUpdatedSkus(ArrayObject $updatedSkus): ReservationInterface
+    {
+        return $this->createReservationSpyCollecting($updatedSkus, fn (ReservationRequestTransfer $reservationRequestTransfer): ?string => $reservationRequestTransfer->getSku());
+    }
+
+    protected function createReservationSpyCollectingTransactionNestingLevels(ArrayObject $transactionNestingLevels): ReservationInterface
+    {
+        return $this->createReservationSpyCollecting($transactionNestingLevels, fn (): int => $this->getTransactionNestingLevel());
+    }
+
+    protected function createReservationSpyCollecting(ArrayObject $collectedValues, Closure $valueReader): ReservationInterface
+    {
+        $reservationMock = $this->getReservationMock();
+        $reservationMock->method('updateReservation')
+            ->willReturnCallback(function (ReservationRequestTransfer $reservationRequestTransfer) use ($collectedValues, $valueReader): void {
+                $collectedValues->append($valueReader($reservationRequestTransfer));
+            });
+
+        return $reservationMock;
+    }
+
+    protected function getTransactionNestingLevel(): int
+    {
+        /** @var \Propel\Runtime\Connection\ConnectionWrapper $connection */
+        $connection = Propel::getConnection();
+
+        return $connection->getNestedTransactionCount();
+    }
+
+    protected function createReservationSpyFailingUpdatesOfSku(string $failingSku, ArrayObject $updatedSkus): ReservationInterface
+    {
+        $reservationMock = $this->getReservationMock();
+        $reservationMock->method('updateReservation')
+            ->willReturnCallback(function (ReservationRequestTransfer $reservationRequestTransfer) use ($failingSku, $updatedSkus): void {
+                $updatedSkus->append($reservationRequestTransfer->getSku());
+                if ($reservationRequestTransfer->getSku() === $failingSku) {
+                    throw new Exception(static::LOCK_WAIT_TIMEOUT_MESSAGE);
+                }
+            });
+
+        return $reservationMock;
+    }
+
+    protected function createReservationSpyFailingFirstUpdate(ArrayObject $updatedSkus): ReservationInterface
+    {
+        $reservationMock = $this->getReservationMock();
+        $reservationMock->method('updateReservation')
+            ->willReturnCallback(function (ReservationRequestTransfer $reservationRequestTransfer) use ($updatedSkus): void {
+                $updatedSkus->append($reservationRequestTransfer->getSku());
+                if ($updatedSkus->count() === 1) {
+                    throw new Exception(static::LOCK_WAIT_TIMEOUT_MESSAGE);
+                }
+            });
+
+        return $reservationMock;
+    }
+
+    protected function createReservationSpyExpectingSingleUpdateThrowing(Exception $exception): ReservationInterface
+    {
+        $reservationMock = $this->getReservationMock();
+        $reservationMock->expects($this->once())
+            ->method('updateReservation')
+            ->willThrowException($exception);
+
+        return $reservationMock;
+    }
+
+    protected function createReservationSpyThrowing(Error $error): ReservationInterface
+    {
+        $reservationMock = $this->getReservationMock();
+        $reservationMock->method('updateReservation')->willThrowException($error);
+
+        return $reservationMock;
     }
 
     protected function createReservationSpyExpectingSingleUpdateForSku(string $sku): ReservationInterface
@@ -487,11 +735,16 @@ class OrderStateMachineTest extends Unit
         return $omsBusinessFactory->createOrderStateMachineBuilder()->createProcess(static::PROCESS_DUMMY_PAYMENT);
     }
 
-    protected function createOrderStateMachineMovingItemToState(
-        SpySalesOrderItem $changedOrderItem,
+    /**
+     * @param array<\Orm\Zed\Sales\Persistence\SpySalesOrderItem> $changedOrderItems
+     */
+    protected function createOrderStateMachineMovingItemsToState(
+        array $changedOrderItems,
         string $targetStateName,
-        ReservationInterface $reservation
+        ReservationInterface $reservation,
+        bool $isCallerTransactionOpen = false
     ): OrderStateMachine {
+        $changedOrderItemIds = array_map(fn (SpySalesOrderItem $changedOrderItem): int => $changedOrderItem->getIdSalesOrderItem(), $changedOrderItems);
         /** @var \Spryker\Zed\Oms\OmsConfig $omsConfig */
         $omsConfig = $this->tester->getModuleConfig();
         $omsBusinessFactory = new OmsBusinessFactory();
@@ -510,13 +763,14 @@ class OrderStateMachineTest extends Unit
                 $omsConfig,
                 $omsBusinessFactory->createEventTriggeredNotifier(),
             ])
-            ->onlyMethods(['checkCondition', 'filterItemsWithOnEnterEvent', 'triggerOnEnterEvents'])
+            ->onlyMethods(['checkCondition', 'filterItemsWithOnEnterEvent', 'triggerOnEnterEvents', 'isCallerTransactionOpen'])
             ->getMock();
 
+        $orderStateMachineMock->method('isCallerTransactionOpen')->willReturn($isCallerTransactionOpen);
         $orderStateMachineMock->method('filterItemsWithOnEnterEvent')->willReturn([]);
         $orderStateMachineMock->method('checkCondition')->willReturnCallback(
-            function (array $transitions, SpySalesOrderItem $orderItem, StateInterface $sourceState) use ($changedOrderItem, $targetStateName): StateInterface {
-                if ($orderItem->getIdSalesOrderItem() !== $changedOrderItem->getIdSalesOrderItem()) {
+            function (array $transitions, SpySalesOrderItem $orderItem, StateInterface $sourceState) use ($changedOrderItemIds, $targetStateName): StateInterface {
+                if (!in_array($orderItem->getIdSalesOrderItem(), $changedOrderItemIds, true)) {
                     return $sourceState;
                 }
 

@@ -16,7 +16,9 @@ use Generated\Shared\Transfer\OmsCheckConditionsQueryCriteriaTransfer;
 use Generated\Shared\Transfer\OmsEventTriggerResponseTransfer;
 use Generated\Shared\Transfer\ReservationRequestTransfer;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderItemState;
+use Orm\Zed\Oms\Persistence\SpyOmsOrderItemStateHistoryQuery;
 use Orm\Zed\Oms\Persistence\SpyOmsOrderProcess;
+use Orm\Zed\Oms\Persistence\SpyOmsTransitionLogQuery;
 use Orm\Zed\Sales\Persistence\SpySalesOrder as ChildSpySalesOrder;
 use Orm\Zed\Sales\Persistence\SpySalesOrderItem;
 use Propel\Runtime\Propel;
@@ -30,6 +32,7 @@ use Spryker\Zed\Oms\Business\Process\EventInterface;
 use Spryker\Zed\Oms\Business\Process\ProcessInterface;
 use Spryker\Zed\Oms\Business\Process\State;
 use Spryker\Zed\Oms\Business\Process\StateInterface;
+use Spryker\Zed\Oms\Business\Process\Transition;
 use Spryker\Zed\Oms\Business\Util\ReadOnlyArrayObject;
 use Spryker\Zed\Oms\Business\Util\ReservationInterface;
 use Spryker\Zed\Oms\Business\Util\TransitionLogInterface;
@@ -79,6 +82,12 @@ class OrderStateMachineTest extends Unit
     protected const string RESERVATION_KEY_PART_B = 'key-part-b';
 
     protected const string LOCK_WAIT_TIMEOUT_MESSAGE = 'Lock wait timeout exceeded';
+
+    protected const string PAST_STATE_CHANGE_DATE_TIME = '2020-01-01 00:00:00';
+
+    protected const string NAME_CHANGED_BY_CONDITION = 'changed-by-condition';
+
+    protected const string CONDITION_EXCEPTION_MESSAGE = 'condition failed';
 
     /**
      * @var \SprykerTest\Zed\Oms\OmsBusinessTester
@@ -591,6 +600,176 @@ class OrderStateMachineTest extends Unit
         // Assert
         $expectedTransactionNestingLevel = $this->getTransactionNestingLevel() + 1;
         $this->assertSame([$expectedTransactionNestingLevel, $expectedTransactionNestingLevel], $transactionNestingLevels->getArrayCopy());
+    }
+
+    public function testCheckConditionsForProcessKeepsLastStateChangeAndWritesNoLogWhenStateDoesNotChange(): void
+    {
+        // Arrange
+        [$orderItem] = $this->createOrderItemsWithPastLastStateChange(1);
+        $orderStateMachine = $this->createOrderStateMachineWithConditionCheck(fn (): bool => false);
+
+        // Act
+        $affectedOrderItemsCount = $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, $this->createConditionalStateToTransitionsMap(), [$orderItem]);
+
+        // Assert
+        $this->assertSame(1, $affectedOrderItemsCount);
+        $this->assertOrderItemIsNotTransitioned($orderItem);
+    }
+
+    /**
+     * @dataProvider changedOrderItemPositionDataProvider
+     */
+    public function testCheckConditionsForProcessWritesOnlyItemsWithChangedStateWhenBatchIsMixed(int $changedOrderItemPosition): void
+    {
+        // Arrange
+        $orderItems = $this->createOrderItemsWithPastLastStateChange(3);
+        $changedOrderItem = $orderItems[$changedOrderItemPosition];
+        $stateHistoryCount = $this->countStateHistoryEntries($changedOrderItem);
+        $orderStateMachine = $this->createOrderStateMachineWithConditionCheck(fn (SpySalesOrderItem $orderItem): bool => $orderItem->getIdSalesOrderItem() === $changedOrderItem->getIdSalesOrderItem());
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, $this->createConditionalStateToTransitionsMap(), $orderItems);
+
+        // Assert
+        unset($orderItems[$changedOrderItemPosition]);
+        array_map(fn (SpySalesOrderItem $orderItem) => $this->assertOrderItemIsNotTransitioned($orderItem), $orderItems);
+        $changedOrderItem->reload();
+        $this->assertSame(static::STATE_NOT_RESERVED, $changedOrderItem->getState()->getName());
+        $this->assertNotSame(static::PAST_STATE_CHANGE_DATE_TIME, $changedOrderItem->getLastStateChange('Y-m-d H:i:s'));
+        $this->assertSame($stateHistoryCount + 1, $this->countStateHistoryEntries($changedOrderItem));
+        $this->assertSame(1, $this->countTransitionLogs($changedOrderItem));
+    }
+
+    /**
+     * @return array<string, array<int>>
+     */
+    public function changedOrderItemPositionDataProvider(): array
+    {
+        return [
+            'changed item is first in batch' => [0],
+            'changed item is last in batch' => [2],
+        ];
+    }
+
+    public function testCheckConditionsForProcessSavesItemModifiedByConditionWhenStateDoesNotChange(): void
+    {
+        // Arrange
+        [$orderItem] = $this->createOrderItemsWithPastLastStateChange(1);
+        $orderStateMachine = $this->createOrderStateMachineWithConditionCheck(function (SpySalesOrderItem $orderItem): bool {
+            $orderItem->setName(static::NAME_CHANGED_BY_CONDITION);
+
+            return false;
+        });
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, $this->createConditionalStateToTransitionsMap(), [$orderItem]);
+
+        // Assert
+        $this->assertOrderItemIsNotTransitioned($orderItem);
+        $this->assertSame(static::NAME_CHANGED_BY_CONDITION, $orderItem->getName());
+    }
+
+    public function testCheckConditionsForProcessKeepsLastStateChangeAndWritesNoLogWhenConditionIsTrueAndTargetStateIsSourceState(): void
+    {
+        // Arrange
+        [$orderItem] = $this->createOrderItemsWithPastLastStateChange(1);
+        $orderStateMachine = $this->createOrderStateMachineWithConditionCheck(fn (): bool => true);
+
+        // Act
+        $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, $this->createConditionalStateToTransitionsMap(static::STATE_RESERVED), [$orderItem]);
+
+        // Assert
+        $this->assertOrderItemIsNotTransitioned($orderItem);
+    }
+
+    public function testCheckConditionsForProcessWritesErrorLogWhenConditionOfLaterItemThrowsException(): void
+    {
+        // Arrange
+        [$unchangedOrderItem, $failedOrderItem] = $this->createOrderItemsWithPastLastStateChange(2);
+        $orderStateMachine = $this->createOrderStateMachineWithConditionCheck(fn (SpySalesOrderItem $orderItem): bool => $orderItem->getIdSalesOrderItem() === $failedOrderItem->getIdSalesOrderItem() ? throw new Exception(static::CONDITION_EXCEPTION_MESSAGE) : false);
+        $exceptionMessage = null;
+
+        // Act
+        try {
+            $orderStateMachine->checkConditionsForProcess($this->createDummyPaymentProcess(), null, $this->createConditionalStateToTransitionsMap(), [$unchangedOrderItem, $failedOrderItem]);
+        } catch (Exception $exception) {
+            $exceptionMessage = $exception->getMessage();
+        }
+
+        // Assert
+        $this->assertSame(static::CONDITION_EXCEPTION_MESSAGE, $exceptionMessage);
+        $transitionLogEntity = SpyOmsTransitionLogQuery::create()->filterByIsError(true)->findOneByFkSalesOrderItem($failedOrderItem->getIdSalesOrderItem());
+        $this->assertNotNull($transitionLogEntity);
+        $this->assertStringContainsString(static::CONDITION_EXCEPTION_MESSAGE, $transitionLogEntity->getErrorMessage());
+    }
+
+    /**
+     * @return array<\Orm\Zed\Sales\Persistence\SpySalesOrderItem>
+     */
+    protected function createOrderItemsWithPastLastStateChange(int $orderItemsAmount): array
+    {
+        $orderItems = $this->createOrderItemsInStateWithUniqueSkus(static::STATE_RESERVED, $orderItemsAmount);
+        foreach ($orderItems as $orderItem) {
+            $orderItem->setLastStateChange(static::PAST_STATE_CHANGE_DATE_TIME)->save();
+        }
+
+        return $orderItems;
+    }
+
+    /**
+     * @return array<string, array<\Spryker\Zed\Oms\Business\Process\TransitionInterface>>
+     */
+    protected function createConditionalStateToTransitionsMap(string $targetStateName = self::STATE_NOT_RESERVED): array
+    {
+        $targetState = new State();
+        $targetState->setName($targetStateName);
+        $transition = new Transition();
+        $transition->setCondition(static::CONDITION_NAME);
+        $transition->setTarget($targetState);
+
+        return [static::STATE_RESERVED => [$transition]];
+    }
+
+    protected function createOrderStateMachineWithConditionCheck(Closure $conditionCheck): OrderStateMachine
+    {
+        $conditionMock = $this->getConditionMock();
+        $conditionMock->method('check')->willReturnCallback($conditionCheck);
+        /** @var \Spryker\Zed\Oms\OmsConfig $omsConfig */
+        $omsConfig = $this->tester->getModuleConfig();
+        $omsBusinessFactory = new OmsBusinessFactory();
+        $omsBusinessFactory->setConfig($omsConfig);
+
+        return new OrderStateMachine(
+            new OmsQueryContainer(),
+            $omsBusinessFactory->createOrderStateMachineBuilder(),
+            $omsBusinessFactory->createUtilTransitionLog([]),
+            $omsBusinessFactory->createOrderStateMachineTimeout(),
+            $omsBusinessFactory->createUtilReadOnlyArrayObject([static::PROCESS_DUMMY_PAYMENT]),
+            (new ConditionCollection())->add($conditionMock, static::CONDITION_NAME),
+            [],
+            $this->getReservationMock(),
+            $omsConfig,
+            $omsBusinessFactory->createEventTriggeredNotifier(),
+        );
+    }
+
+    protected function assertOrderItemIsNotTransitioned(SpySalesOrderItem $orderItem): void
+    {
+        $orderItem->reload();
+
+        $this->assertSame(static::STATE_RESERVED, $orderItem->getState()->getName());
+        $this->assertSame(static::PAST_STATE_CHANGE_DATE_TIME, $orderItem->getLastStateChange('Y-m-d H:i:s'));
+        $this->assertSame(0, $this->countTransitionLogs($orderItem));
+    }
+
+    protected function countTransitionLogs(SpySalesOrderItem $orderItem): int
+    {
+        return SpyOmsTransitionLogQuery::create()->filterByFkSalesOrderItem($orderItem->getIdSalesOrderItem())->count();
+    }
+
+    protected function countStateHistoryEntries(SpySalesOrderItem $orderItem): int
+    {
+        return SpyOmsOrderItemStateHistoryQuery::create()->filterByFkSalesOrderItem($orderItem->getIdSalesOrderItem())->count();
     }
 
     /**

@@ -250,6 +250,10 @@ class TransitionLog implements TransitionLogInterface
             return;
         }
 
+        if (!isset($this->logEntities[$salesOrderItem->getIdSalesOrderItem()])) {
+            return;
+        }
+
         $this->logEntities[$salesOrderItem->getIdSalesOrderItem()]->save();
     }
 

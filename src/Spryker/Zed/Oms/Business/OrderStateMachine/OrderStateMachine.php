@@ -723,7 +723,15 @@ class OrderStateMachine implements OrderStateMachineInterface, CheckConditionFor
         }
 
         foreach ($orderItems as $i => $orderItem) {
-            $this->setState($orderItems[$i], $targetStateMap[$i]);
+            $idSalesOrderItem = $orderItem->getIdSalesOrderItem();
+
+            if ($sourceStateBuffer[$idSalesOrderItem] === $targetStateMap[$i]) {
+                $log->deleteLog($idSalesOrderItem);
+
+                continue;
+            }
+
+            $this->setState($orderItem, $targetStateMap[$i]);
         }
 
         return $sourceStateBuffer;

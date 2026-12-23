@@ -14,7 +14,9 @@ use Exception;
 use Generated\Shared\Transfer\LockTransfer;
 use Orm\Zed\Oms\Persistence\SpyOmsStateMachineLock;
 use Propel\Runtime\Exception\PropelException;
+use Propel\Runtime\Propel;
 use RuntimeException;
+use Spryker\Zed\Kernel\Persistence\EntityManager\TransactionTrait;
 use Spryker\Zed\Oms\Business\Exception\LockException;
 use Spryker\Zed\Oms\OmsConfig;
 use Spryker\Zed\Oms\Persistence\OmsQueryContainerInterface;
@@ -24,6 +26,9 @@ use Spryker\Zed\Propel\Persistence\BatchProcessor\ActiveRecordBatchProcessorTrai
 class TriggerLocker implements LockerInterface
 {
     use ActiveRecordBatchProcessorTrait;
+    use TransactionTrait;
+
+    protected const int RELEASE_CHUNK_SIZE = 200;
 
     /**
      * @var string
@@ -133,9 +138,45 @@ class TriggerLocker implements LockerInterface
 
             return;
         }
+
+        $identifiers = array_unique((array)$identifiers);
+        sort($identifiers, SORT_STRING);
+        $isCallerTransactionOpen = Propel::getConnection()->inTransaction();
+
+        foreach (array_chunk($identifiers, max(1, static::RELEASE_CHUNK_SIZE)) as $identifierChunk) {
+            $this->releaseChunk($identifierChunk, $isCallerTransactionOpen);
+        }
+    }
+
+    /**
+     * @param array<string> $identifiers
+     *
+     * @throws \Exception
+     */
+    protected function releaseChunk(array $identifiers, bool $isCallerTransactionOpen): void
+    {
+        try {
+            $this->getTransactionHandler()->handleTransaction(function () use ($identifiers): void {
+                $this->deleteLocksOneByOne($identifiers);
+            });
+        } catch (Exception $exception) {
+            if ($isCallerTransactionOpen) {
+                throw $exception;
+            }
+
+            $this->deleteLocksOneByOne($identifiers);
+        }
+    }
+
+    /**
+     * @param array<string> $identifiers
+     */
+    protected function deleteLocksOneByOne(array $identifiers): void
+    {
         // To avoid deadlocks in concurrent requests removing is done one by one,
         // see https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html#innodb-gap-locks
-        foreach ((array)$identifiers as $identifier) {
+        // The gap locks stay until the chunk is committed, so inserts of other identifiers between the deleted ones can wait.
+        foreach ($identifiers as $identifier) {
             $this->queryContainer
                 ->queryLockItemsByIdentifier($identifier)
                 ->delete();
@@ -179,7 +220,7 @@ class TriggerLocker implements LockerInterface
         }
 
         try {
-            $isCommitSuccess = $this->commitIdentical();
+            $isCommitSuccess = $this->getTransactionHandler()->handleTransaction(fn (): bool => $this->commitIdentical());
         } catch (Exception $exception) {
             throw new LockException(
                 sprintf(
@@ -189,6 +230,8 @@ class TriggerLocker implements LockerInterface
                 $exception->getCode(),
                 $exception,
             );
+        } finally {
+            $this->resetEntitiesForCommit();
         }
 
         return $isCommitSuccess;
